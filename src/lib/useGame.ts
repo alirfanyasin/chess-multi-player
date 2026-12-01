@@ -11,6 +11,39 @@ import { findTimeControl, formatClock, initialClock, NO_CLOCK } from "./timeCont
 const ID_PREFIX =
   (import.meta.env.VITE_GAME_ID as string | undefined)?.trim() || "catur-berdua-7q3xk9";
 
+/**
+ * Server ICE untuk menembus NAT. STUN cukup kalau kedua pemain di jaringan
+ * yang "ramah"; antar jaringan berbeda (data seluler/CGNAT, WiFi kantor)
+ * butuh TURN server yang meneruskan data. Isi VITE_TURN_* di .env / Vercel.
+ */
+const TURN: RTCIceServer | null = (() => {
+  const env = import.meta.env;
+  const urls = ((env.VITE_TURN_URLS as string | undefined) ?? "")
+    .split(",")
+    .map((u) => u.trim())
+    .filter(Boolean);
+  const username = (env.VITE_TURN_USERNAME as string | undefined)?.trim();
+  const credential = (env.VITE_TURN_CREDENTIAL as string | undefined)?.trim();
+  // TURN tanpa username/credential membuat RTCPeerConnection error, jadi abaikan.
+  return urls.length && username && credential ? { urls, username, credential } : null;
+})();
+
+function iceServers(): RTCIceServer[] {
+  const servers: RTCIceServer[] = [
+    { urls: ["stun:stun.l.google.com:19302", "stun:stun.cloudflare.com:3478"] },
+  ];
+  if (TURN) servers.push(TURN);
+  // Cadangan: TURN publik bawaan PeerJS (gratis, tapi sering penuh/mati).
+  servers.push({
+    urls: ["turn:eu-0.turn.peerjs.com:3478", "turn:us-0.turn.peerjs.com:3478"],
+    username: "peerjs",
+    credential: "peerjsp",
+  });
+  return servers;
+}
+const PEER_OPTIONS = { config: { iceServers: iceServers() } };
+export const hasTurnServer = !!TURN;
+
 /** Kode permainan: 4 digit angka. */
 export const isRoomCode = (v: string) => /^\d{4}$/.test(v);
 export const randomRoomCode = () => String(Math.floor(Math.random() * 10_000)).padStart(4, "0");
@@ -424,6 +457,19 @@ export function useGame(myName: string, room: Room, onCodeChange?: (code: string
 
     function attach(conn: DataConnection) {
       connRef.current = conn;
+      // Tampilkan kemajuan WebRTC supaya kegagalan NAT terlihat jelas di log.
+      const pc = conn.peerConnection;
+      pc?.addEventListener("iceconnectionstatechange", () => {
+        if (disposed || connRef.current !== conn) return;
+        const st = pc.iceConnectionState;
+        if (st === "checking") note("Mencari jalur jaringan ke lawan…");
+        else if (st === "failed")
+          note(
+            hasTurnServer
+              ? "Jalur jaringan gagal dibuat, termasuk lewat TURN server."
+              : "Jalur langsung diblokir jaringan (NAT/firewall). Pasang TURN server (VITE_TURN_*).",
+          );
+      });
       conn.on("data", (raw) => {
         lastSeen = Date.now();
         handle(raw as Message, conn);
@@ -443,7 +489,7 @@ export function useGame(myName: string, room: Room, onCodeChange?: (code: string
       if (disposed) return;
       const id = roomPeerId(s.code);
       note(`Membuat permainan dengan kode ${s.code}…`);
-      const p = new Peer(id);
+      const p = new Peer(id, PEER_OPTIONS);
       peer = p;
       p.on("open", (id) => {
         claimAttempts = 0;
@@ -451,9 +497,17 @@ export function useGame(myName: string, room: Room, onCodeChange?: (code: string
         update({ isHost: true, status: "waiting", error: null, myPeerId: id, attempts: 0 });
       });
       p.on("connection", (conn) => {
+        const who = (conn.metadata as { name?: string; device?: string } | undefined) ?? {};
+        const current = connRef.current;
+        if (current && !(current.open && s.status === "connected")) {
+          // Percobaan sebelumnya belum pernah tersambung (mis. macet karena NAT):
+          // jangan dianggap lawan, ganti dengan percobaan yang baru.
+          connRef.current = null;
+          current.close();
+          note("Percobaan sebelumnya belum tersambung, diganti dengan yang baru.");
+        }
         if (connRef.current) {
           // Sudah ada dua pemain.
-          const who = (conn.metadata as { name?: string; device?: string } | undefined) ?? {};
           note(`Orang ketiga${who.name ? ` ${who.name}` : ""} (${who.device ?? conn.peer}) mencoba masuk, ditolak.`);
           conn.on("open", () => {
             conn.send({
@@ -471,7 +525,15 @@ export function useGame(myName: string, room: Room, onCodeChange?: (code: string
           });
           return;
         }
+        note(`${who.name ?? "Seseorang"} (${who.device ?? conn.peer}) mencoba menyambung…`);
         attach(conn);
+        // Saluran tidak terbuka dalam batas waktu: lepaskan supaya tidak memblokir percobaan berikutnya.
+        later(() => {
+          if (conn.open || connRef.current !== conn) return;
+          connRef.current = null;
+          conn.close();
+          note(`Gagal membuka saluran dengan ${who.name ?? "lawan"}. Menunggu percobaan berikutnya.`);
+        }, CONNECT_TIMEOUT_MS + 2_000);
       });
       p.on("disconnected", () => {
         // Putus dari server sinyal saja; koneksi ke lawan masih jalan.
@@ -513,7 +575,7 @@ export function useGame(myName: string, room: Room, onCodeChange?: (code: string
 
     function startAsGuest() {
       if (disposed) return;
-      const p = new Peer();
+      const p = new Peer(PEER_OPTIONS);
       peer = p;
       p.on("open", (id) => {
         update({ isHost: false, myPeerId: id });
