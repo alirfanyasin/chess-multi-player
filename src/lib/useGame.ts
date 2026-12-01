@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useReducer, useRef } from "react";
 import Peer, { type DataConnection } from "peerjs";
 import { Chess, type Square } from "chess.js";
-import { opposite, type Clock, type Color, type ManualEnd, type Message, type Snapshot } from "./protocol";
+import { opposite, type Clock, type Color, type ManualEnd, type Message, type PeerInfo, type Snapshot } from "./protocol";
 import { findTimeControl, formatClock, initialClock, NO_CLOCK } from "./timeControl";
 
 const GAME_ID =
@@ -33,6 +33,45 @@ export type Status =
 
 export type EndedBy = "self" | "kicked";
 
+export type LogEntry = { at: number; text: string };
+const MAX_LOG = 12;
+
+/** Label singkat perangkat & browser, mis. "HP Android · Chrome". */
+export function deviceLabel(): string {
+  const ua = navigator.userAgent;
+  const os = /iPhone|iPod/.test(ua)
+    ? "HP iPhone"
+    : /iPad/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1)
+      ? "iPad"
+      : /Android/.test(ua)
+        ? /Mobile/.test(ua)
+          ? "HP Android"
+          : "Tablet Android"
+        : /Windows/.test(ua)
+          ? "Windows"
+          : /Mac OS X/.test(ua)
+            ? "Mac"
+            : /CrOS/.test(ua)
+              ? "Chromebook"
+              : /Linux/.test(ua)
+                ? "Linux"
+                : "Perangkat lain";
+  const browser = /Edg\//.test(ua)
+    ? "Edge"
+    : /OPR\/|Opera/.test(ua)
+      ? "Opera"
+      : /SamsungBrowser/.test(ua)
+        ? "Samsung Internet"
+        : /Firefox|FxiOS/.test(ua)
+          ? "Firefox"
+          : /Chrome|CriOS/.test(ua)
+            ? "Chrome"
+            : /Safari/.test(ua)
+              ? "Safari"
+              : "Browser";
+  return `${os} · ${browser}`;
+}
+
 export type ResultReason =
   | "checkmate"
   | "resign"
@@ -55,6 +94,16 @@ type State = {
   isHost: boolean;
   myColor: Color;
   opponentName: string | null;
+  opponentDevice: string | null;
+  opponentPeerId: string | null;
+  /** ID koneksi saya di server sinyal (null = belum terdaftar). */
+  myPeerId: string | null;
+  /** Berapa kali menyambung ke Pemain 1 gagal berturut-turut. */
+  attempts: number;
+  /** Riwayat singkat proses koneksi, untuk ditampilkan saat menunggu. */
+  log: LogEntry[];
+  /** Pemain yang sedang main (diisi saat status "full"). */
+  players: PeerInfo[];
   /** True kalau lawan pernah tersambung lalu pergi (permainan diulang dari awal). */
   lostOpponent: boolean;
   /** Kenapa sesi saya berakhir (hanya saat status "ended"). */
@@ -75,6 +124,12 @@ export function useGame(myName: string) {
     isHost: false,
     myColor: "w",
     opponentName: null,
+    opponentDevice: null,
+    opponentPeerId: null,
+    myPeerId: null,
+    attempts: 0,
+    log: [],
+    players: [],
     lostOpponent: false,
     endedBy: null,
     error: null,
@@ -92,6 +147,14 @@ export function useGame(myName: string) {
   const update = useCallback(
     (patch: Partial<State>) => {
       Object.assign(s, patch);
+      rerender();
+    },
+    [s],
+  );
+
+  const note = useCallback(
+    (text: string) => {
+      s.log = [...s.log.slice(-(MAX_LOG - 1)), { at: Date.now(), text }];
       rerender();
     },
     [s],
@@ -187,7 +250,7 @@ export function useGame(myName: string) {
     let disposed = false;
     let peer: Peer | null = null;
     let lastSeen = 0;
-    let attempts = 0;
+    const myDevice = deviceLabel();
     const timers = new Set<number>();
     const later = (fn: () => void, ms: number) => {
       const t = window.setTimeout(() => {
@@ -206,19 +269,32 @@ export function useGame(myName: string) {
           conn.send({
             type: "welcome",
             name: myName,
+            device: myDevice,
             yourColor: opposite(s.myColor),
             game: snapshot(),
           } satisfies Message);
           resumeClock();
-          update({ opponentName: msg.name, status: "connected", lostOpponent: false, drawOffer: null });
+          note(`Lawan masuk: ${msg.name} (${msg.device ?? "perangkat tidak diketahui"}).`);
+          update({
+            opponentName: msg.name,
+            opponentDevice: msg.device ?? null,
+            opponentPeerId: conn.peer,
+            status: "connected",
+            lostOpponent: false,
+            drawOffer: null,
+          });
           break;
         }
         case "welcome":
           loadSnapshot(msg.game);
           resumeClock();
+          note(`Tersambung ke Pemain 1: ${msg.name} (${msg.device ?? "perangkat tidak diketahui"}).`);
           update({
             myColor: msg.yourColor,
             opponentName: msg.name,
+            opponentDevice: msg.device ?? null,
+            opponentPeerId: conn.peer,
+            attempts: 0,
             status: "connected",
             lostOpponent: false,
           });
@@ -227,7 +303,8 @@ export function useGame(myName: string) {
           connRef.current = null;
           conn.close();
           peer?.destroy();
-          update({ status: "full" });
+          note("Ditolak: permainan sudah penuh.");
+          update({ status: "full", players: msg.players ?? [] });
           break;
         case "move":
           if (s.end) break;
@@ -278,11 +355,13 @@ export function useGame(myName: string) {
     function opponentGone() {
       if (disposed) return;
       resetBoard();
+      note(`Koneksi dengan ${s.opponentName ?? "lawan"} terputus.`);
+      const gone = { lostOpponent: true, opponentName: null, opponentDevice: null, opponentPeerId: null };
       if (s.isHost) {
-        update({ status: "waiting", lostOpponent: true, opponentName: null });
+        update({ status: "waiting", ...gone });
       } else {
         // Pemain 1 hilang: coba ambil alih jadi Pemain 1.
-        update({ status: "starting", lostOpponent: true, opponentName: null });
+        update({ status: "starting", myPeerId: null, ...gone });
         peer?.destroy();
         later(startAsHost, RETRY_MS);
       }
@@ -302,7 +381,7 @@ export function useGame(myName: string) {
         peer?.destroy();
       }, 300);
       resetBoard();
-      update({ status: "ended", endedBy: by, opponentName: null, lostOpponent: false });
+      update({ status: "ended", endedBy: by, opponentName: null, lostOpponent: false, myPeerId: null });
     }
 
     actions.current = {
@@ -333,14 +412,30 @@ export function useGame(myName: string) {
 
     function startAsHost() {
       if (disposed) return;
+      note(`Mencoba jadi Pemain 1 dengan ID ${HOST_ID}…`);
       const p = new Peer(HOST_ID);
       peer = p;
-      p.on("open", () => update({ isHost: true, status: "waiting", error: null }));
+      p.on("open", (id) => {
+        note(`Berhasil: kamu Pemain 1 (${id}). Menunggu lawan.`);
+        update({ isHost: true, status: "waiting", error: null, myPeerId: id, attempts: 0 });
+      });
       p.on("connection", (conn) => {
         if (connRef.current) {
           // Sudah ada dua pemain.
+          const who = (conn.metadata as { name?: string; device?: string } | undefined) ?? {};
+          note(`Orang ketiga${who.name ? ` ${who.name}` : ""} (${who.device ?? conn.peer}) mencoba masuk, ditolak.`);
           conn.on("open", () => {
-            conn.send({ type: "full" } satisfies Message);
+            conn.send({
+              type: "full",
+              players: [
+                { name: myName, device: myDevice, peerId: HOST_ID },
+                {
+                  name: s.opponentName ?? "?",
+                  device: s.opponentDevice ?? undefined,
+                  peerId: s.opponentPeerId ?? undefined,
+                },
+              ],
+            } satisfies Message);
             setTimeout(() => conn.close(), 500);
           });
           return;
@@ -358,9 +453,11 @@ export function useGame(myName: string) {
       p.on("error", (err) => {
         if (err.type === "unavailable-id") {
           // Pemain 1 sudah ada → saya jadi Pemain 2.
+          note(`ID ${HOST_ID} sudah dipakai tab/perangkat lain → kamu jadi Pemain 2.`);
           p.destroy();
           startAsGuest();
         } else if (!connRef.current) {
+          note(`Error: ${err.message}`);
           update({ status: "failed", error: err.message });
         }
       });
@@ -370,35 +467,41 @@ export function useGame(myName: string) {
       if (disposed) return;
       const p = new Peer();
       peer = p;
-      p.on("open", () => {
-        update({ isHost: false, status: "connecting", error: null });
-        const conn = p.connect(HOST_ID, { reliable: true });
+      p.on("open", (id) => {
+        note(`ID koneksi kamu ${id}. Menyambung ke ${HOST_ID} (percobaan ${s.attempts + 1}/${MAX_CONNECT_ATTEMPTS})…`);
+        update({ isHost: false, status: "connecting", error: null, myPeerId: id });
+        const conn = p.connect(HOST_ID, { reliable: true, metadata: { name: myName, device: myDevice } });
         attach(conn);
         const timeout = later(() => {
           if (conn.open) return;
           // Pemain 1 tidak menjawab: kemungkinan ID-nya basi. Coba lagi dari awal.
           connRef.current = null;
           p.destroy();
-          if (++attempts >= MAX_CONNECT_ATTEMPTS) {
-            update({ status: "failed", error: "Waktu habis saat menyambung." });
+          const attempts = s.attempts + 1;
+          note(`Pemain 1 (${HOST_ID}) tidak menjawab dalam ${CONNECT_TIMEOUT_MS / 1000} detik.`);
+          if (attempts >= MAX_CONNECT_ATTEMPTS) {
+            update({ status: "failed", attempts, myPeerId: null, error: "Waktu habis saat menyambung." });
           } else {
-            update({ status: "starting" });
+            update({ status: "starting", attempts, myPeerId: null });
             later(startAsHost, RETRY_MS);
           }
         }, CONNECT_TIMEOUT_MS);
         conn.on("open", () => {
           clearTimeout(timeout);
-          attempts = 0;
-          conn.send({ type: "hello", name: myName } satisfies Message);
+          note("Saluran ke Pemain 1 terbuka, berkenalan…");
+          conn.send({ type: "hello", name: myName, device: myDevice } satisfies Message);
         });
       });
       p.on("error", (err) => {
         if (err.type === "peer-unavailable") {
           // Pemain 1 baru saja pergi; coba lagi dari awal.
+          note(`${HOST_ID} sudah tidak ada. Mencoba ambil alih jadi Pemain 1.`);
           connRef.current = null;
           p.destroy();
+          update({ myPeerId: null });
           later(startAsHost, RETRY_MS);
         } else if (!connRef.current?.open) {
+          note(`Error: ${err.message}`);
           update({ status: "failed", error: err.message });
         }
       });
@@ -515,6 +618,10 @@ export function useGame(myName: string) {
   return {
     ...s,
     gameId: GAME_ID,
+    hostId: HOST_ID,
+    maxAttempts: MAX_CONNECT_ATTEMPTS,
+    connectTimeoutMs: CONNECT_TIMEOUT_MS,
+    myDevice: deviceLabel(),
     isDefaultGameId: !import.meta.env.VITE_GAME_ID,
     fen: chess.fen(),
     history: chess.history(),

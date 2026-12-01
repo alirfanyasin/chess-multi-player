@@ -6,6 +6,7 @@ import type { PieceStyleId } from "../lib/pieces";
 import GameBoard from "./GameBoard";
 import MoveList from "./MoveList";
 import Settings from "./Settings";
+import ConnectionInfo from "./ConnectionInfo";
 
 const colorLabel = (c: Color) => (c === "w" ? "Putih" : "Hitam");
 const PIECE_KEY = "catur-berdua:pieces";
@@ -26,6 +27,26 @@ export default function Game({ name }: { name: string }) {
   const opponent = g.opponentName ?? "Lawan";
   const nameOf = (c: Color) => (c === g.myColor ? name : opponent);
 
+  const info = (open: boolean) => (
+    <ConnectionInfo
+      gameId={g.gameId}
+      hostId={g.hostId}
+      isHost={g.isHost}
+      status={g.status}
+      myName={name}
+      myDevice={g.myDevice}
+      myPeerId={g.myPeerId}
+      opponentName={g.opponentName}
+      opponentDevice={g.opponentDevice}
+      opponentPeerId={g.opponentPeerId}
+      attempts={g.attempts}
+      maxAttempts={g.maxAttempts}
+      log={g.log}
+      players={g.players}
+      open={open}
+    />
+  );
+
   const changePieceStyle = (v: PieceStyleId) => {
     setPieceStyle(v);
     try {
@@ -39,7 +60,21 @@ export default function Game({ name }: { name: string }) {
     return (
       <div className="card center">
         <p>Permainan sudah penuh: sudah ada dua pemain.</p>
+        {g.players.length > 0 && (
+          <ul className="plain">
+            {g.players.map((p, i) => (
+              <li key={i}>
+                <b>{p.name}</b> · {p.device ?? "perangkat tidak diketahui"}
+              </li>
+            ))}
+          </ul>
+        )}
+        <p className="hint">
+          Kalau salah satunya tab kamu sendiri yang lupa ditutup (mis. di HP), buka tab itu lalu tekan
+          &nbsp;<b>Keluar dari sesi</b>, atau tutup tabnya.
+        </p>
         <button onClick={() => location.reload()}>Coba lagi</button>
+        {info(false)}
       </div>
     );
   }
@@ -62,7 +97,9 @@ export default function Game({ name }: { name: string }) {
       <div className="card center">
         <p>Gagal tersambung. Coba pakai jaringan lain (misalnya Wi-Fi rumah).</p>
         {g.error && <p className="hint">{g.error}</p>}
+        {g.attempts > 0 && <StuckHint hostId={g.hostId} />}
         <button onClick={() => location.reload()}>Muat ulang</button>
+        {info(true)}
       </div>
     );
   }
@@ -134,6 +171,14 @@ export default function Game({ name }: { name: string }) {
               </p>
             ) : (
               <p>{connection}</p>
+            )}
+            {g.attempts > 0 && g.status !== "waiting" && (
+              <>
+                <p className="hint">
+                  Percobaan gagal {g.attempts}/{g.maxAttempts}: Pemain 1 tidak menjawab.
+                </p>
+                <StuckHint hostId={g.hostId} />
+              </>
             )}
           </div>
         )}
@@ -223,6 +268,8 @@ export default function Game({ name }: { name: string }) {
           onPieceStyleChange={changePieceStyle}
         />
 
+        {info(!connected)}
+
         <MoveList history={g.history} />
         {g.isDefaultGameId && (
           <p className="hint">
@@ -256,6 +303,16 @@ function describeResult(r: GameResult, nameOf: (c: Color) => string): string {
     case "fifty":
       return "Remis: aturan 50 langkah.";
   }
+}
+
+function StuckHint({ hostId }: { hostId: string }) {
+  return (
+    <p className="hint stuck">
+      ID Pemain 1 (<code>{hostId}</code>) masih dipegang tab lain yang tidak merespons. Biasanya ini tab yang lupa
+      ditutup di HP/laptop lain dan sedang tertidur. Buka tab itu lalu tekan <b>Keluar dari sesi</b> (atau tutup
+      tabnya); setelah ±1 menit tempatnya kosong dan kamu otomatis jadi Pemain 1.
+    </p>
+  );
 }
 
 type ClockView = { text: string; running: boolean; low: boolean } | null;

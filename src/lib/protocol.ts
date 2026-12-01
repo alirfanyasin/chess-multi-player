@@ -20,14 +20,23 @@ export type Snapshot = {
   end: ManualEnd | null;
 };
 
+/** Identitas sebuah koneksi, ditampilkan supaya tab yang "nyangkut" mudah dikenali. */
+export type PeerInfo = {
+  name: string;
+  /** Perangkat & browser, mis. "HP Android · Chrome". */
+  device?: string;
+  /** ID koneksi PeerJS. */
+  peerId?: string;
+};
+
 /** Pesan yang dikirim antar browser lewat WebRTC DataChannel. */
 export type Message =
   // P2 → P1: perkenalan. Setiap sesi baru selalu mulai dari papan awal.
-  | { type: "hello"; name: string }
+  | { type: "hello"; name: string; device?: string }
   // P1 → P2: nama P1, warna P2, dan state permainan saat ini.
-  | { type: "welcome"; name: string; yourColor: Color; game: Snapshot }
-  // P1 → orang ketiga: permainan sudah penuh.
-  | { type: "full" }
+  | { type: "welcome"; name: string; device?: string; yourColor: Color; game: Snapshot }
+  // P1 → orang ketiga: permainan sudah penuh, beserta siapa saja yang sedang main.
+  | { type: "full"; players?: PeerInfo[] }
   // Langkah + sisa waktu kedua pemain setelah langkah (sudah termasuk increment).
   | { type: "move"; from: string; to: string; promotion?: string; clock: Clock | null }
   // Ganti kontrol waktu (hanya sebelum langkah pertama atau setelah selesai).
