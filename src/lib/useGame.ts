@@ -4,17 +4,36 @@ import { Chess, type Square } from "chess.js";
 import { opposite, type Clock, type Color, type ManualEnd, type Message, type PeerInfo, type Snapshot } from "./protocol";
 import { findTimeControl, formatClock, initialClock, NO_CLOCK } from "./timeControl";
 
-const GAME_ID =
-  (import.meta.env.VITE_GAME_ID as string | undefined)?.trim() || "catur-berdua-ganti-kode-ini";
-/** ID tetap milik Pemain 1. Siapa yang berhasil mengambilnya jadi Pemain 1. */
-const HOST_ID = `${GAME_ID}-p1`;
+/**
+ * Awalan ID koneksi di server sinyal PeerJS (dipakai bersama banyak aplikasi),
+ * supaya kode 4 digit kita tidak bentrok dengan aplikasi lain.
+ */
+const ID_PREFIX =
+  (import.meta.env.VITE_GAME_ID as string | undefined)?.trim() || "catur-berdua-7q3xk9";
+
+/** Kode permainan: 4 digit angka. */
+export const isRoomCode = (v: string) => /^\d{4}$/.test(v);
+export const randomRoomCode = () => String(Math.floor(Math.random() * 10_000)).padStart(4, "0");
+/** ID koneksi milik pembuat kode. */
+const roomPeerId = (code: string) => `${ID_PREFIX}-${code}`;
+
+export type Room = {
+  code: string;
+  /** host = membuat kode (Pemain 1), guest = gabung dengan kode lawan. */
+  role: "host" | "guest";
+  /** True kalau sesi ini dilanjutkan setelah refresh. */
+  resumed?: boolean;
+};
 
 const CONNECT_TIMEOUT_MS = 8_000;
 /**
- * Kalau Pemain 1 menutup browser secara paksa, ID-nya bisa masih tercatat di
- * server sinyal sampai ±1 menit. Selama itu kita terus mencoba ulang.
+ * Kalau pembuat kode me-refresh / menutup browser secara paksa, ID-nya bisa
+ * masih tercatat di server sinyal sebentar. Selama itu kita terus mencoba ulang.
  */
-const MAX_CONNECT_ATTEMPTS = 15;
+const MAX_CONNECT_ATTEMPTS = 10;
+/** Pembuat kode yang me-refresh mencoba merebut kembali kodenya selama ±30 detik. */
+const MAX_CLAIM_ATTEMPTS = 10;
+const CLAIM_RETRY_MS = 3_000;
 const HEARTBEAT_MS = 3_000;
 const PEER_TIMEOUT_MS = 10_000;
 const RETRY_MS = 1_500;
@@ -28,6 +47,7 @@ export type Status =
   | "connecting" // saya Pemain 2, sedang menyambung
   | "connected"
   | "full"
+  | "notfound" // kode yang dimasukkan tidak ada
   | "failed"
   | "ended"; // sesi saya sudah berakhir (keluar sendiri / dikeluarkan lawan)
 
@@ -91,6 +111,8 @@ export type GameResult = {
 
 type State = {
   status: Status;
+  /** Kode permainan yang sedang dipakai (bisa berganti kalau kode acak bentrok). */
+  code: string;
   isHost: boolean;
   myColor: Color;
   opponentName: string | null;
@@ -116,12 +138,13 @@ type State = {
   drawOffer: "sent" | "received" | null;
 };
 
-export function useGame(myName: string) {
+export function useGame(myName: string, room: Room, onCodeChange?: (code: string) => void) {
   const chess = useRef(new Chess()).current;
   const [, rerender] = useReducer((x: number) => x + 1, 0);
   const s = useRef<State>({
     status: "starting",
-    isHost: false,
+    code: room.code,
+    isHost: room.role === "host",
     myColor: "w",
     opponentName: null,
     opponentDevice: null,
@@ -251,6 +274,8 @@ export function useGame(myName: string) {
     let peer: Peer | null = null;
     let lastSeen = 0;
     const myDevice = deviceLabel();
+    /** Pernah tersambung ke pembuat kode di sesi ini. */
+    let everConnected = false;
     const timers = new Set<number>();
     const later = (fn: () => void, ms: number) => {
       const t = window.setTimeout(() => {
@@ -288,7 +313,8 @@ export function useGame(myName: string) {
         case "welcome":
           loadSnapshot(msg.game);
           resumeClock();
-          note(`Tersambung ke Pemain 1: ${msg.name} (${msg.device ?? "perangkat tidak diketahui"}).`);
+          everConnected = true;
+          note(`Tersambung ke ${msg.name} (${msg.device ?? "perangkat tidak diketahui"}).`);
           update({
             myColor: msg.yourColor,
             opponentName: msg.name,
@@ -344,7 +370,7 @@ export function useGame(myName: string) {
       }
     }
 
-    /** Lawan pergi: permainan diulang dari awal dan saya menunggu pemain berikutnya. */
+    /** Lawan pergi: permainan diulang dari awal dan saya menunggu / menyambung ulang. */
     function onLost(conn: DataConnection) {
       if (connRef.current !== conn) return;
       connRef.current = null;
@@ -360,10 +386,9 @@ export function useGame(myName: string) {
       if (s.isHost) {
         update({ status: "waiting", ...gone });
       } else {
-        // Pemain 1 hilang: coba ambil alih jadi Pemain 1.
-        update({ status: "starting", myPeerId: null, ...gone });
-        peer?.destroy();
-        later(startAsHost, RETRY_MS);
+        // Pembuat kode hilang (mungkin cuma refresh): coba sambung lagi ke kode yang sama.
+        update({ status: "connecting", attempts: 0, ...gone });
+        later(connectToHost, RETRY_MS);
       }
     }
 
@@ -410,13 +435,19 @@ export function useGame(myName: string) {
       conn.on("error", () => onLost(conn));
     }
 
+    // ---------- Pembuat kode (Pemain 1) ----------
+
+    let claimAttempts = 0;
+
     function startAsHost() {
       if (disposed) return;
-      note(`Mencoba jadi Pemain 1 dengan ID ${HOST_ID}…`);
-      const p = new Peer(HOST_ID);
+      const id = roomPeerId(s.code);
+      note(`Membuat permainan dengan kode ${s.code}…`);
+      const p = new Peer(id);
       peer = p;
       p.on("open", (id) => {
-        note(`Berhasil: kamu Pemain 1 (${id}). Menunggu lawan.`);
+        claimAttempts = 0;
+        note(`Kode ${s.code} siap (${id}). Menunggu lawan.`);
         update({ isHost: true, status: "waiting", error: null, myPeerId: id, attempts: 0 });
       });
       p.on("connection", (conn) => {
@@ -428,7 +459,7 @@ export function useGame(myName: string) {
             conn.send({
               type: "full",
               players: [
-                { name: myName, device: myDevice, peerId: HOST_ID },
+                { name: myName, device: myDevice, peerId: id },
                 {
                   name: s.opponentName ?? "?",
                   device: s.opponentDevice ?? undefined,
@@ -445,17 +476,32 @@ export function useGame(myName: string) {
       p.on("disconnected", () => {
         // Putus dari server sinyal saja; koneksi ke lawan masih jalan.
         // Ditunda: destroy() juga memicu event ini sebelum peer ditandai
-        // hancur, dan reconnect() di situ membuat ID Pemain 1 tetap terpakai.
+        // hancur, dan reconnect() di situ membuat ID tetap terpakai.
         setTimeout(() => {
           if (!disposed && peer === p && !p.destroyed) p.reconnect();
         }, 0);
       });
       p.on("error", (err) => {
         if (err.type === "unavailable-id") {
-          // Pemain 1 sudah ada → saya jadi Pemain 2.
-          note(`ID ${HOST_ID} sudah dipakai tab/perangkat lain → kamu jadi Pemain 2.`);
           p.destroy();
-          startAsGuest();
+          if (!room.resumed) {
+            // Kode acak kebetulan sudah dipakai orang lain: ambil kode baru.
+            const old = s.code;
+            s.code = randomRoomCode();
+            onCodeChange?.(s.code);
+            note(`Kode ${old} sudah dipakai, ganti ke ${s.code}.`);
+            startAsHost();
+          } else if (++claimAttempts < MAX_CLAIM_ATTEMPTS) {
+            // Setelah refresh, ID lama kadang masih tercatat sebentar di server.
+            note(`Kode ${s.code} masih tercatat dari sesi sebelumnya, mencoba lagi…`);
+            update({ status: "starting", attempts: claimAttempts });
+            later(startAsHost, CLAIM_RETRY_MS);
+          } else {
+            update({
+              status: "failed",
+              error: `Kode ${s.code} masih dipakai tab/perangkat lain. Buat kode baru.`,
+            });
+          }
         } else if (!connRef.current) {
           note(`Error: ${err.message}`);
           update({ status: "failed", error: err.message });
@@ -463,48 +509,82 @@ export function useGame(myName: string) {
       });
     }
 
+    // ---------- Yang gabung (Pemain 2) ----------
+
     function startAsGuest() {
       if (disposed) return;
       const p = new Peer();
       peer = p;
       p.on("open", (id) => {
-        note(`ID koneksi kamu ${id}. Menyambung ke ${HOST_ID} (percobaan ${s.attempts + 1}/${MAX_CONNECT_ATTEMPTS})…`);
-        update({ isHost: false, status: "connecting", error: null, myPeerId: id });
-        const conn = p.connect(HOST_ID, { reliable: true, metadata: { name: myName, device: myDevice } });
-        attach(conn);
-        const timeout = later(() => {
-          if (conn.open) return;
-          // Pemain 1 tidak menjawab: kemungkinan ID-nya basi. Coba lagi dari awal.
-          connRef.current = null;
-          p.destroy();
-          const attempts = s.attempts + 1;
-          note(`Pemain 1 (${HOST_ID}) tidak menjawab dalam ${CONNECT_TIMEOUT_MS / 1000} detik.`);
-          if (attempts >= MAX_CONNECT_ATTEMPTS) {
-            update({ status: "failed", attempts, myPeerId: null, error: "Waktu habis saat menyambung." });
-          } else {
-            update({ status: "starting", attempts, myPeerId: null });
-            later(startAsHost, RETRY_MS);
-          }
-        }, CONNECT_TIMEOUT_MS);
-        conn.on("open", () => {
-          clearTimeout(timeout);
-          note("Saluran ke Pemain 1 terbuka, berkenalan…");
-          conn.send({ type: "hello", name: myName, device: myDevice } satisfies Message);
-        });
+        update({ isHost: false, myPeerId: id });
+        connectToHost();
+      });
+      p.on("disconnected", () => {
+        setTimeout(() => {
+          if (!disposed && peer === p && !p.destroyed) p.reconnect();
+        }, 0);
       });
       p.on("error", (err) => {
         if (err.type === "peer-unavailable") {
-          // Pemain 1 baru saja pergi; coba lagi dari awal.
-          note(`${HOST_ID} sudah tidak ada. Mencoba ambil alih jadi Pemain 1.`);
-          connRef.current = null;
-          p.destroy();
-          update({ myPeerId: null });
-          later(startAsHost, RETRY_MS);
+          const c = connRef.current;
+          if (c && !c.open) {
+            connRef.current = null;
+            c.close();
+            retryConnect("missing");
+          }
         } else if (!connRef.current?.open) {
           note(`Error: ${err.message}`);
           update({ status: "failed", error: err.message });
         }
       });
+    }
+
+    function connectToHost() {
+      const p = peer;
+      if (disposed || !p || p.destroyed) return;
+      const target = roomPeerId(s.code);
+      note(`Menyambung ke kode ${s.code} (percobaan ${s.attempts + 1}/${MAX_CONNECT_ATTEMPTS})…`);
+      update({ status: "connecting", error: null });
+      const conn = p.connect(target, { reliable: true, metadata: { name: myName, device: myDevice } });
+      attach(conn);
+      const timeout = later(() => {
+        if (conn.open || connRef.current !== conn) return;
+        // Pembuat kode terdaftar tapi tidak menjawab (mis. tab tertidur di HP).
+        connRef.current = null;
+        conn.close();
+        retryConnect("timeout");
+      }, CONNECT_TIMEOUT_MS);
+      conn.on("open", () => {
+        clearTimeout(timeout);
+        timers.delete(timeout);
+        note("Saluran terbuka, berkenalan…");
+        conn.send({ type: "hello", name: myName, device: myDevice } satisfies Message);
+      });
+    }
+
+    function retryConnect(reason: "missing" | "timeout") {
+      if (disposed) return;
+      const attempts = s.attempts + 1;
+      if (reason === "missing" && !everConnected && !room.resumed) {
+        note(`Kode ${s.code} tidak ditemukan.`);
+        update({ status: "notfound", attempts });
+        return;
+      }
+      note(
+        reason === "missing"
+          ? `Kode ${s.code} belum aktif (pembuatnya mungkin sedang refresh).`
+          : `Pembuat kode ${s.code} tidak menjawab dalam ${CONNECT_TIMEOUT_MS / 1000} detik.`,
+      );
+      if (attempts >= MAX_CONNECT_ATTEMPTS) {
+        update({
+          status: "failed",
+          attempts,
+          error: everConnected ? "Pembuat kode sudah keluar." : "Pembuat kode tidak menjawab.",
+        });
+      } else {
+        update({ attempts });
+        later(connectToHost, RETRY_MS);
+      }
     }
 
     const heartbeat = window.setInterval(() => {
@@ -558,7 +638,8 @@ export function useGame(myName: string) {
     };
     window.addEventListener("pageshow", onShow);
 
-    startAsHost();
+    if (room.role === "host") startAsHost();
+    else startAsGuest();
 
     return () => {
       disposed = true;
@@ -572,7 +653,7 @@ export function useGame(myName: string) {
       connRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [myName]);
+  }, [myName, room.code, room.role]);
 
   // ---------- Aksi dari UI ----------
 
@@ -617,12 +698,10 @@ export function useGame(myName: string) {
 
   return {
     ...s,
-    gameId: GAME_ID,
-    hostId: HOST_ID,
+    hostId: roomPeerId(s.code),
     maxAttempts: MAX_CONNECT_ATTEMPTS,
     connectTimeoutMs: CONNECT_TIMEOUT_MS,
     myDevice: deviceLabel(),
-    isDefaultGameId: !import.meta.env.VITE_GAME_ID,
     fen: chess.fen(),
     history: chess.history(),
     turn: chess.turn() as Color,

@@ -374,3 +374,64 @@ ul.plain {
   max-width: 36ch;
   text-align: center;
 }
+
+/* Lobi & kode permainan */
+.stack {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+}
+.stack p {
+  margin: 0;
+}
+.lobby {
+  max-width: 420px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.lobby-hello {
+  margin: 0;
+}
+.lobby-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.lobby-card h2 {
+  margin: 0;
+  font-size: 1.1rem;
+}
+.lobby-card .hint {
+  margin: 0;
+}
+.code-input {
+  font: inherit;
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 2rem;
+  letter-spacing: 0.5em;
+  text-align: center;
+  padding: 8px 0 8px 0.5em;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+}
+.room-code {
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 2.6rem;
+  font-weight: 700;
+  letter-spacing: 0.3em;
+  padding-left: 0.3em;
+  color: var(--accent);
+  user-select: all;
+}
+button.link {
+  background: none;
+  color: var(--accent);
+  padding: 0;
+  font-weight: 400;
+  text-decoration: underline;
+}

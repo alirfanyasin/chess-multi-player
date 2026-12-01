@@ -2,10 +2,9 @@ import type { LogEntry } from "../lib/useGame";
 import type { PeerInfo } from "../lib/protocol";
 
 type Props = {
-  gameId: string;
+  code: string;
   hostId: string;
   isHost: boolean;
-  status: string;
   myName: string;
   myDevice: string;
   myPeerId: string | null;
@@ -25,12 +24,7 @@ const time = (t: number) =>
 
 /** Rincian koneksi: siapa saya, ke mana saya menyambung, dan apa yang sedang terjadi. */
 export default function ConnectionInfo(p: Props) {
-  const role =
-    p.status === "waiting" || (p.status === "connected" && p.isHost)
-      ? "Pemain 1"
-      : p.status === "connecting" || p.status === "connected"
-        ? "Pemain 2"
-        : "belum ditentukan";
+  const role = p.isHost ? "pembuat kode (Pemain 1)" : "gabung (Pemain 2)";
 
   return (
     <details className="card conn-info" open={p.open}>
@@ -39,7 +33,7 @@ export default function ConnectionInfo(p: Props) {
       <dl>
         <dt>Kode permainan</dt>
         <dd>
-          <code>{p.gameId}</code>
+          <b>{p.code}</b>
         </dd>
         <dt>Kamu</dt>
         <dd>
@@ -49,7 +43,7 @@ export default function ConnectionInfo(p: Props) {
         <dd>
           <code>{p.myPeerId ?? "—"}</code>
         </dd>
-        <dt>ID Pemain 1</dt>
+        <dt>ID pembuat kode</dt>
         <dd>
           <code>{p.hostId}</code>
           {p.myPeerId === p.hostId && " (kamu)"}

@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { useGame, type GameResult } from "../lib/useGame";
+import { useGame, type GameResult, type Room } from "../lib/useGame";
 import { opposite, type Color } from "../lib/protocol";
 import { formatClock } from "../lib/timeControl";
 import type { PieceStyleId } from "../lib/pieces";
@@ -21,18 +21,29 @@ function readPieceStyle(): PieceStyleId {
   return "klasik";
 }
 
-export default function Game({ name }: { name: string }) {
-  const g = useGame(name);
+type Props = {
+  name: string;
+  room: Room;
+  /** Kode acak berganti karena bentrok. */
+  onCodeChange: (code: string) => void;
+  /** Ulangi koneksi dengan kode yang sama. */
+  onRetry: () => void;
+  /** Kembali ke lobi (buat / gabung kode). */
+  onExit: () => void;
+};
+
+export default function Game({ name, room, onCodeChange, onRetry, onExit }: Props) {
+  const g = useGame(name, room, onCodeChange);
+  const [copied, setCopied] = useState(false);
   const [pieceStyle, setPieceStyle] = useState<PieceStyleId>(readPieceStyle);
   const opponent = g.opponentName ?? "Lawan";
   const nameOf = (c: Color) => (c === g.myColor ? name : opponent);
 
   const info = (open: boolean) => (
     <ConnectionInfo
-      gameId={g.gameId}
+      code={g.code}
       hostId={g.hostId}
       isHost={g.isHost}
-      status={g.status}
       myName={name}
       myDevice={g.myDevice}
       myPeerId={g.myPeerId}
@@ -47,6 +58,31 @@ export default function Game({ name }: { name: string }) {
     />
   );
 
+  const exitButtons = (
+    <div className="row">
+      <button onClick={onRetry}>Coba lagi</button>
+      <button className="secondary" onClick={onExit}>
+        Kembali ke lobi
+      </button>
+    </div>
+  );
+
+  const share = async () => {
+    const url = `${location.origin}${location.pathname}?kode=${g.code}`;
+    const text = `Main catur bareng aku! Kode: ${g.code}`;
+    try {
+      if (navigator.share) {
+        await navigator.share({ title: "Catur Berdua", text, url });
+        return;
+      }
+      await navigator.clipboard.writeText(`${text}\n${url}`);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    } catch {
+      /* dibatalkan */
+    }
+  };
+
   const changePieceStyle = (v: PieceStyleId) => {
     setPieceStyle(v);
     try {
@@ -58,8 +94,10 @@ export default function Game({ name }: { name: string }) {
 
   if (g.status === "full") {
     return (
-      <div className="card center">
-        <p>Permainan sudah penuh: sudah ada dua pemain.</p>
+      <div className="card center stack">
+        <p>
+          Permainan dengan kode <b>{g.code}</b> sudah penuh: sudah ada dua pemain.
+        </p>
         {g.players.length > 0 && (
           <ul className="plain">
             {g.players.map((p, i) => (
@@ -73,7 +111,7 @@ export default function Game({ name }: { name: string }) {
           Kalau salah satunya tab kamu sendiri yang lupa ditutup (mis. di HP), buka tab itu lalu tekan
           &nbsp;<b>Keluar dari sesi</b>, atau tutup tabnya.
         </p>
-        <button onClick={() => location.reload()}>Coba lagi</button>
+        {exitButtons}
         {info(false)}
       </div>
     );
@@ -81,24 +119,37 @@ export default function Game({ name }: { name: string }) {
 
   if (g.status === "ended") {
     return (
-      <div className="card center">
+      <div className="card center stack">
         <p>
           {g.endedBy === "kicked"
             ? "Sesi kamu diakhiri oleh lawan."
             : "Kamu sudah keluar. Sesi kamu berakhir."}
         </p>
-        <button onClick={() => location.reload()}>Masuk lagi</button>
+        <button onClick={onExit}>Kembali ke lobi</button>
+      </div>
+    );
+  }
+
+  if (g.status === "notfound") {
+    return (
+      <div className="card center stack">
+        <p>
+          Kode <b>{g.code}</b> tidak ditemukan.
+        </p>
+        <p className="hint">Pastikan kodenya benar dan temanmu sudah menekan “Buat kode” dan masih membuka halamannya.</p>
+        {exitButtons}
+        {info(false)}
       </div>
     );
   }
 
   if (g.status === "failed") {
     return (
-      <div className="card center">
-        <p>Gagal tersambung. Coba pakai jaringan lain (misalnya Wi-Fi rumah).</p>
-        {g.error && <p className="hint">{g.error}</p>}
-        {g.attempts > 0 && <StuckHint hostId={g.hostId} />}
-        <button onClick={() => location.reload()}>Muat ulang</button>
+      <div className="card center stack">
+        <p>Gagal tersambung{g.error ? `: ${g.error}` : "."}</p>
+        {!g.isHost && g.attempts > 0 && <StuckHint code={g.code} />}
+        <p className="hint">Kalau terus gagal, coba pakai jaringan lain (misalnya Wi-Fi rumah).</p>
+        {exitButtons}
         {info(true)}
       </div>
     );
@@ -107,15 +158,17 @@ export default function Game({ name }: { name: string }) {
   const connection = (() => {
     switch (g.status) {
       case "starting":
-        return g.lostOpponent ? "Lawan keluar. Menyiapkan permainan baru…" : "Menyiapkan koneksi…";
+        return g.isHost ? `Menyiapkan kode ${g.code}…` : "Menyiapkan koneksi…";
       case "waiting":
         return g.lostOpponent
-          ? "Lawan keluar. Permainan diulang dari awal, menunggu lawan baru…"
-          : "Menunggu lawan membuka web…";
+          ? `Lawan keluar. Permainan diulang dari awal, menunggu lawan baru (kode ${g.code})…`
+          : `Menunggu lawan bergabung dengan kode ${g.code}…`;
       case "connecting":
-        return "Menyambung ke lawan…";
+        return g.lostOpponent
+          ? `Lawan terputus. Mencoba menyambung ulang ke kode ${g.code}…`
+          : `Menyambung ke kode ${g.code}…`;
       default:
-        return `Tersambung dengan ${opponent}`;
+        return `Tersambung dengan ${opponent} · Kode ${g.code}`;
     }
   })();
 
@@ -166,18 +219,23 @@ export default function Game({ name }: { name: string }) {
           <div className="card center waiting">
             <div className="spinner" />
             {g.status === "waiting" ? (
-              <p>
-                Kamu main <b>{colorLabel(g.myColor)}</b>. Minta temanmu membuka web ini juga.
-              </p>
+              <>
+                <p>Bagikan kode ini ke temanmu:</p>
+                <div className="room-code">{g.code}</div>
+                <button onClick={share}>{copied ? "Link disalin ✓" : "Bagikan link"}</button>
+                <p className="hint">
+                  Kamu main <b>{colorLabel(g.myColor)}</b>. Temanmu pilih “Gabung” lalu masukkan kode di atas.
+                </p>
+              </>
             ) : (
               <p>{connection}</p>
             )}
-            {g.attempts > 0 && g.status !== "waiting" && (
+            {g.attempts > 0 && g.status === "connecting" && (
               <>
                 <p className="hint">
-                  Percobaan gagal {g.attempts}/{g.maxAttempts}: Pemain 1 tidak menjawab.
+                  Percobaan {g.attempts}/{g.maxAttempts} gagal.
                 </p>
-                <StuckHint hostId={g.hostId} />
+                <StuckHint code={g.code} />
               </>
             )}
           </div>
@@ -271,11 +329,6 @@ export default function Game({ name }: { name: string }) {
         {info(!connected)}
 
         <MoveList history={g.history} />
-        {g.isDefaultGameId && (
-          <p className="hint">
-            Catatan: <code>VITE_GAME_ID</code> belum diatur, jadi kode default yang dipakai.
-          </p>
-        )}
       </aside>
     </div>
   );
@@ -305,12 +358,11 @@ function describeResult(r: GameResult, nameOf: (c: Color) => string): string {
   }
 }
 
-function StuckHint({ hostId }: { hostId: string }) {
+function StuckHint({ code }: { code: string }) {
   return (
     <p className="hint stuck">
-      ID Pemain 1 (<code>{hostId}</code>) masih dipegang tab lain yang tidak merespons. Biasanya ini tab yang lupa
-      ditutup di HP/laptop lain dan sedang tertidur. Buka tab itu lalu tekan <b>Keluar dari sesi</b> (atau tutup
-      tabnya); setelah ±1 menit tempatnya kosong dan kamu otomatis jadi Pemain 1.
+      Kode <b>{code}</b> terdaftar, tapi pembuatnya tidak merespons. Biasanya tabnya sedang tertidur (mis. HP
+      terkunci atau tab di belakang). Minta temanmu membuka lagi tab tersebut, atau membuat kode baru.
     </p>
   );
 }

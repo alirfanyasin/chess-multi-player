@@ -23,9 +23,9 @@ export default function NameForm({ initial, onSubmit }: Props) {
         onChange={(e) => setName(e.target.value)}
       />
       <button type="submit" disabled={!trimmed}>
-        Main
+        Lanjut
       </button>
-      <p className="hint">Yang masuk duluan main Putih, yang kedua main Hitam.</p>
+      <p className="hint">Setelah ini kamu bisa membuat kode atau gabung dengan kode temanmu.</p>
     </form>
   );
 }
